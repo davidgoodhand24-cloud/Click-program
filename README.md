@@ -14,7 +14,7 @@ Existing users create a Netlify Identity account with their existing email and c
 
 The server-only `LEGACY_SUPABASE_SERVICE_ROLE_KEY` environment variable provides access to the existing Supabase source for migration. It must never be placed in frontend files. The importer reads source data without modifying it. A trainer's records are imported atomically on the first matching trainer or assigned-client login. Existing IDs, programs, exercise prescriptions, client assignments, and trainer notes are retained. Programs with no normalized prescriptions fall back to their embedded day data, converting legacy rest values such as `90s` to seconds. Completed imports are recorded so retries cannot overwrite edits made in the new app. Invalid references stop the import instead of silently dropping records.
 
-Existing trainer status carries over from the source profile. New accounts default to client access; new trainer access requires the server-controlled `trainer` role in Netlify Identity. Profile counts and signup metadata cannot grant trainer access.
+Imported trainers keep their trainer access. For other accounts, the server checks the current Netlify Identity `trainer` role on every authenticated API request, including for accounts that originally signed in as clients. Without that role, they have client access. Profile counts and signup metadata cannot grant trainer access.
 
 ## Validation
 

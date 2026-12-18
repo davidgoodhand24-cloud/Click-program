@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { verifyRequestOrigin } from '@netlify/identity';
 import { db } from '../../db/index.ts';
-import { profiles, clients, exercises, programs, programExercises, clientPrograms } from '../../db/schema.ts';
+import { profiles, clients, exercises, programs, programExercises, clientPrograms, imports } from '../../db/schema.ts';
 import { prescriptions, hydrateDays, InputError } from './prescriptions.mjs';
 import { migrateForEmail } from './legacy.mjs';
 
@@ -25,16 +25,25 @@ async function authenticate(req) {
   if (!user.id || !user.email || !user.confirmed_at) fail('Confirm your email before continuing.', 401);
   return user;
 }
-async function profileFor(user) {
-  let [profile] = await db.select().from(profiles).where(eq(profiles.auth_id, user.id));
+async function withCurrentRole(profile, user, database) {
+  const roles = user.app_metadata?.roles;
+  if (Array.isArray(roles) && roles.includes('trainer')) return { ...profile, role: 'trainer' };
+  if (profile.role === 'trainer') {
+    const [legacyImport] = await database.select({ trainer_id: imports.trainer_id }).from(imports).where(eq(imports.trainer_id, profile.id));
+    if (legacyImport) return profile;
+  }
+  return { ...profile, role: 'client' };
+}
+export async function profileFor(user, database = db, migrate = migrateForEmail) {
+  const [profile] = await database.select().from(profiles).where(eq(profiles.auth_id, user.id));
   if (profile) {
-    await db.update(clients).set({ user_id: profile.id }).where(and(eq(clients.email, profile.email), sql`${clients.user_id} is null`));
-    return profile;
+    await database.update(clients).set({ user_id: profile.id }).where(and(eq(clients.email, profile.email), sql`${clients.user_id} is null`));
+    return withCurrentRole(profile, user, database);
   }
   const email = user.email.trim().toLowerCase();
   // Match source records only after Identity has verified ownership of the email address.
-  const legacy = await migrateForEmail(db, email);
-  return db.transaction(async tx => {
+  const legacy = await migrate(database, email);
+  const linkedProfile = await database.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${email}))`);
     let [p] = await tx.select().from(profiles).where(eq(profiles.email, email));
     if (p?.auth_id && p.auth_id !== user.id) fail('This email is already linked to another account.', 409);
@@ -42,12 +51,12 @@ async function profileFor(user) {
     else [p] = await tx.insert(profiles).values({
       ...(legacy?.id ? { id: legacy.id } : {}), auth_id: user.id, email,
       full_name: legacy?.full_name || user.user_metadata?.full_name || email.split('@')[0],
-      // New trainer access is controlled by trusted Identity roles, never signup metadata or record counts.
-      role: user.app_metadata?.roles?.includes('trainer') ? 'trainer' : 'client',
+      role: 'client',
     }).returning();
     await tx.update(clients).set({ user_id: p.id }).where(and(eq(clients.email, email), sql`${clients.user_id} is null`));
     return p;
   });
+  return withCurrentRole(linkedProfile, user, database);
 }
 export async function accessiblePrograms(profile, database = db) {
   if (profile.role === 'trainer') return database.select().from(programs).where(eq(programs.trainer_id, profile.id));
