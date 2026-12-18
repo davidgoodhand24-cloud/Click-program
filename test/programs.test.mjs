@@ -5,7 +5,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema.ts';
-import handler, { saveProgram, dataQuery, enrichedPrograms } from '../netlify/server/index.mjs';
+import handler, { saveProgram, dataQuery, enrichedPrograms, profileFor } from '../netlify/server/index.mjs';
 import { prescriptions, hydrateDays } from '../netlify/server/prescriptions.mjs';
 const engine = new PGlite(); // Disposable test database only; production uses Netlify Database.
 const database = drizzle({ client: engine, schema });
@@ -29,6 +29,31 @@ before(async () => {
   clientId = c.id;
 });
 after(() => engine.close());
+test('a linked client gets trainer access when Identity grants the role, and loses it on removal', async () => {
+  const user = { id: 'role-test', email: 'role@example.test' };
+  const original = await profileFor(user, database, async () => undefined);
+  const elevated = await profileFor({ ...user, app_metadata: { roles: ['trainer'] } }, database);
+  assert.equal(original.role, 'client');
+  assert.equal(elevated.role, 'trainer');
+  assert.equal(elevated.id, original.id);
+  assert.deepEqual(await dataQuery(elevated, { table: 'exercises' }, database), { data: [] });
+
+  await database.update(schema.profiles).set({ role: 'trainer' }).where(eq(schema.profiles.id, original.id));
+  const revoked = await profileFor({ ...user, user_metadata: { roles: ['trainer'] } }, database);
+  assert.equal(revoked.role, 'client');
+  await assert.rejects(dataQuery(revoked, { table: 'exercises' }, database), { status: 403 });
+});
+
+test('a successfully imported trainer keeps access without a Netlify Identity role', async () => {
+  const [imported] = await database.insert(schema.profiles).values({ email: 'imported@example.test', role: 'trainer', full_name: 'Imported trainer' }).returning();
+  await database.insert(schema.imports).values({ trainer_id: imported.id });
+  const user = { id: 'imported-role-test', email: imported.email };
+  const linked = await profileFor(user, database, async () => imported);
+  assert.equal(linked.id, imported.id);
+  assert.equal(linked.role, 'trainer');
+  assert.equal((await profileFor(user, database)).role, 'trainer');
+});
+
 test('prescriptions preserve zero weight/rest, null weight, repeated exercises and ordering', () => {
   const rows = prescriptions([{ exercises: [entry({ weight: 0, rest_time: 0 }), entry({ weight: '' })] }, { exercises: [entry()] }]);
   assert.deepEqual(rows.map(r => [r.day_number,r.position,r.weight,r.rest_time]), [[1,0,'0',0],[1,1,null,90],[2,0,'22.5',90]]);
